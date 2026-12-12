@@ -6,7 +6,8 @@ Everything runs as a **simulation**: no physical hardware is needed.
 
 Team: *(add team member names here)*
 
-Wokwi project (ESP32 + sensors): https://wokwi.com/projects/483146949897082881
+Wokwi project (ESP32 + sensors): https://wokwi.com/projects/483233986227501057
+
 
 ## How it works
 
