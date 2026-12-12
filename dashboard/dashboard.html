@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Cold Chain Digital Twin</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; background: #eef3f8; margin: 0; padding: 20px; color: #1f2d3d; }
+    h1 { margin: 0 0 6px 0; }
+    h2 { margin: 22px 0 10px 0; }
+    .sub { color: #5b6b7b; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
+    .card { background: white; border-radius: 10px; padding: 14px; box-shadow: 0 1px 4px rgba(0,0,0,0.15); }
+    .label { font-size: 13px; color: #5b6b7b; }
+    .value { font-size: 28px; font-weight: bold; margin-top: 8px; }
+    .unit { font-size: 14px; font-weight: normal; color: #5b6b7b; }
+    .badge { display: inline-block; padding: 4px 14px; border-radius: 14px; color: white; font-size: 20px; }
+    .ok { background: #2e9e5b; }
+    .warming { background: #e08a00; }
+    .unsafe { background: #d63b3b; }
+    .off { background: #8a97a5; }
+    #stale, #chartMsg { color: #d63b3b; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1>Cold Chain Refrigerator - Digital Twin</h1>
+  <div class="sub">
+    Connection: <span id="conn">connecting...</span> |
+    Last update: <span id="last">--</span>
+    <span id="stale"></span>
+  </div>
+
+  <h2>Live sensor data</h2>
+  <div class="grid">
+    <div class="card"><div class="label">Temperature</div>
+      <div class="value"><span id="temp">--</span> <span class="unit">C</span></div></div>
+    <div class="card"><div class="label">Humidity</div>
+      <div class="value"><span id="hum">--</span> <span class="unit">%</span></div></div>
+    <div class="card"><div class="label">Door</div>
+      <div class="value"><span id="door" class="badge off">--</span></div></div>
+    <div class="card"><div class="label">Compressor current</div>
+      <div class="value"><span id="current">--</span> <span class="unit">A</span></div></div>
+    <div class="card"><div class="label">Backup fan</div>
+      <div class="value"><span id="fan" class="badge off">--</span></div></div>
+    <div class="card"><div class="label">Local alarm</div>
+      <div class="value"><span id="alarm" class="badge off">--</span></div></div>
+  </div>
+
+  <h2>Temperature trend</h2>
+  <div class="card">
+    <div id="chartMsg"></div>
+    <div style="position: relative; height: 300px;">
+      <canvas id="tempChart"></canvas>
+    </div>
+  </div>
+
+  <h2>Twin output</h2>
+  <div class="grid">
+    <div class="card"><div class="label">Status</div>
+      <div class="value"><span id="status" class="badge off">--</span></div></div>
+    <div class="card"><div class="label">Time to unsafe</div>
+      <div class="value"><span id="eta">--</span></div></div>
+    <div class="card"><div class="label">Duty cycle</div>
+      <div class="value"><span id="duty">--</span> <span class="unit">%</span></div></div>
+    <div class="card"><div class="label">Energy</div>
+      <div class="value"><span id="energy">--</span> <span class="unit">Wh</span></div></div>
+  </div>
+
+  <script>
+    const BASE = "mariam-p19-cold-chain-digital-twin";
+    const MAX_POINTS = 60;
+    let lastMsgTime = null;
+    let chart = null;
+
+    function show(id, value) {
+      document.getElementById(id).textContent = value;
+    }
+
+    function setBadge(id, text, cls) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = "badge " + cls;
+    }
+
+    // ---- Chart (if the library failed to load, say so instead of stopping everything) ----
+    if (typeof Chart === "undefined") {
+      show("chartMsg", "Chart library failed to load (check internet / ad-blocker).");
+    } else {
+      chart = new Chart(document.getElementById("tempChart"), {
+        type: "line",
+        data: {
+          labels: [],
+          datasets: [
+            { label: "Temperature (C)", data: [], borderColor: "#1f77b4", tension: 0.2, pointRadius: 0 },
+            { label: "Unsafe limit (8 C)", data: [], borderColor: "#d63b3b", borderDash: [6, 4], pointRadius: 0 }
+          ]
+        },
+        options: {
+          animation: false,
+          maintainAspectRatio: false,
+          scales: {
+            x: { title: { display: true, text: "Simulation time (s)" } },
+            y: { title: { display: true, text: "Temperature (C)" }, suggestedMin: 0, suggestedMax: 12 }
+          }
+        }
+      });
+    }
+
+    function addPoint(t, temp) {
+      if (chart === null) return;
+      chart.data.labels.push(t);
+      chart.data.datasets[0].data.push(temp);
+      chart.data.datasets[1].data.push(8);
+      if (chart.data.labels.length > MAX_POINTS) {
+        chart.data.labels.shift();
+        chart.data.datasets.forEach(d => d.data.shift());
+      }
+      chart.update();
+    }
+
+    // ---- MQTT ----
+    if (typeof mqtt === "undefined") {
+      show("conn", "MQTT library failed to load (check internet / ad-blocker)");
+    } else {
+      const client = mqtt.connect("wss://broker.hivemq.com:8884/mqtt");
+
+      client.on("connect", () => {
+        show("conn", "connected");
+        client.subscribe(BASE + "/telemetry");
+        client.subscribe(BASE + "/twin");
+      });
+
+      client.on("close", () => show("conn", "disconnected"));
+
+      client.on("message", (topic, payload) => {
+        let data;
+        try {
+          data = JSON.parse(payload.toString());
+        } catch (e) {
+          return;
+        }
+        lastMsgTime = Date.now();
+
+        if (topic.endsWith("/telemetry")) {
+          if (data.temp < -50) return;
+          show("temp", data.temp.toFixed(1));
+          addPoint(data.t, data.temp);
+          show("hum", data.hum);
+          show("current", data.current.toFixed(2));
+          setBadge("door", data.door === 1 ? "OPEN" : "CLOSED", data.door === 1 ? "warming" : "ok");
+          setBadge("fan", data.fan === 1 ? "ON" : "OFF", data.fan === 1 ? "warming" : "ok");
+          setBadge("alarm", data.alarm === 1 ? "ALARM" : "NORMAL", data.alarm === 1 ? "unsafe" : "ok");
+        } else if (topic.endsWith("/twin")) {
+          const colors = { OK: "ok", WARMING: "warming", UNSAFE: "unsafe" };
+          setBadge("status", data.status, colors[data.status] || "off");
+          show("eta", data.eta_s === null ? "--" : data.eta_s + " s");
+          show("duty", data.duty_pct);
+          show("energy", data.energy_wh);
+        }
+      });
+    }
+
+    setInterval(() => {
+      if (lastMsgTime === null) return;
+      const secs = Math.round((Date.now() - lastMsgTime) / 1000);
+      show("last", secs + " s ago");
+      show("stale", secs > 20 ? " - NO DATA (is the simulation running?)" : "");
+    }, 1000);
+  </script>
+</body>
+</html>
